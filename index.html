@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>家务提醒</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#28a745">
+  <style>
+    body { font-family: Arial, sans-serif; margin: 10px; background: #f8f9fa; font-size:16px; }
+    h1 { text-align: center; font-size:1.8em; }
+    .task { background:#fff; padding:12px; margin:8px 0; border-radius:8px; box-shadow:0 2px 4px rgba(0,0,0,0.1); word-wrap:break-word; }
+    .done { color:green; }
+    .pending { color:red; }
+    button { padding:8px 12px; border:none; border-radius:5px; cursor:pointer; font-size:14px; display:inline-block; width:30%; margin:2px 1.5%; }
+    button.complete { background:#28a745; color:white; }
+    button.edit { background:#007bff; color:white; }
+    button.delete { background:#dc3545; color:white; }
+    #addForm { margin-bottom:20px; }
+    #addForm input, #addForm select, #addForm button, #addForm textarea { width:100%; box-sizing:border-box; margin-bottom:8px; }
+
+    /* 已过期：淡红色底色 + 红色边框 */
+    .overdue {
+      border:2px solid #e53935;
+      box-shadow:0 0 10px rgba(229,57,53,0.6);
+      background: #ffebee;  /* 淡红色 */
+    }
+
+    /* 快到期：淡黄色底色 + 黄色边框 */
+    .warning {
+      border:2px solid #fbc02d;
+      box-shadow:0 0 8px rgba(251,192,45,0.5);
+      background: #fffde7;  /* 淡黄色 */
+    }
+
+    /* 编辑对话框样式 */
+    .modal {
+      display: none;
+      position: fixed;
+      z-index: 1000;
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 100%;
+      overflow: auto;
+      background-color: rgba(0,0,0,0.5);
+    }
+
+    .modal-content {
+      background-color: #fefefe;
+      margin: 5% auto;
+      padding: 20px;
+      border: none;
+      border-radius: 10px;
+      width: 90%;
+      max-width: 500px;
+      box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+    }
+
+    .close {
+      color: #aaa;
+      float: right;
+      font-size: 28px;
+      font-weight: bold;
+      cursor: pointer;
+    }
+
+    .close:hover,
+    .close:focus {
+      color: black;
+    }
+
+    .modal-content input,
+    .modal-content textarea {
+      width: 100%;
+      box-sizing: border-box;
+      margin-bottom: 10px;
+      padding: 8px;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+    }
+
+    .modal-content button {
+      width: 48%;
+      margin: 1%;
+    }
+
+    .note {
+      font-style: italic;
+      color: #666;
+      margin-top: 5px;
+    }
+  </style>
+</head>
+
+<body>
+
+<h1>🧹 家务提醒</h1>
+
+<div id="addForm">
+  <input type="text" id="taskName" placeholder="任务名称">
+  <input type="number" id="customDays" placeholder="请输入周期天数">
+  <textarea id="taskNote" placeholder="备注（可选）" rows="2"></textarea>
+  <button onclick="addTask()">➕ 添加任务</button>
+</div>
+
+<h2>任务列表</h2>
+<div id="taskList"></div>
+
+<!-- 编辑对话框 -->
+<div id="editModal" class="modal">
+  <div class="modal-content">
+    <span class="close" onclick="closeEditModal()">&times;</span>
+    <h3>编辑任务</h3>
+    <input type="text" id="editTaskName" placeholder="任务名称">
+    <input type="number" id="editFrequency" placeholder="周期天数">
+    <input type="date" id="editLastDone" placeholder="上次完成时间">
+    <textarea id="editTaskNote" placeholder="备注（可选）" rows="3"></textarea>
+    <button class="complete" onclick="saveEdit()">保存</button>
+    <button class="delete" onclick="closeEditModal()">取消</button>
+  </div>
+</div>
+
+<script>
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("service-worker.js").then(()=>console.log("SW registered"));
+  }
+
+  let tasks = JSON.parse(localStorage.getItem("tasks")) || [];
+  let editingIndex = -1;
+
+  // 请求通知权限
+  if ("Notification" in window && Notification.permission !== "granted") {
+    Notification.requestPermission();
+  }
+
+  function saveTasks() {
+    localStorage.setItem("tasks", JSON.stringify(tasks));
+  }
+
+  function daysDiff(date1, date2) {
+    const diff = Math.ceil((date1 - date2)/(1000*60*60*24));
+    return diff;
+  }
+
+  function notifyTask(task, daysLeft) {
+    if ("Notification" in window && Notification.permission === "granted") {
+      const title = `家务提醒：${task.name}`;
+      const body = daysLeft > 0 ? `还剩 ${daysLeft} 天需要完成` : `已到期，请尽快完成`;
+      new Notification(title, { body });
+    }
+  }
+
+  function applyStatusColor(taskDiv, task, remainingDays) {
+    // 清除之前的类
+    taskDiv.classList.remove("overdue", "warning");
+
+    if (task._status === "pending") {
+      if (remainingDays <= 0) {
+        // 已到期：红色
+        taskDiv.classList.add("overdue");
+      } else if (remainingDays <= 3) {
+        // 快到期：黄色
+        taskDiv.classList.add("warning");
+      }
+    } else if (task._status === "done") {
+      // 已完成的任务，如果下次完成时间在2天以内也显示黄色
+      if (remainingDays <= 2) {
+        taskDiv.classList.add("warning");
+      }
+    }
+  }
+
+  function renderTasks() {
+    const list = document.getElementById("taskList");
+    list.innerHTML = "";
+    const today = new Date();
+
+    tasks.forEach(task => {
+      if (!task.last_done) {
+        task._status = "pending";
+      } else {
+        task._status = (today >= new Date(task.next_due)) ? "pending" : "done";
+      }
+    });
+
+    const sortedTasks = tasks.slice().sort((a,b) => {
+      if(a._status === b._status) return 0;
+      return a._status === "pending" ? -1 : 1;
+    });
+
+    sortedTasks.forEach(task => {
+      const taskDiv = document.createElement("div");
+      taskDiv.className = "task";
+
+      const nextDueDate = new Date(task.next_due);
+      const dueStr = nextDueDate.toISOString().split("T")[0];
+      const remainingDays = daysDiff(nextDueDate, today);
+      const lastDoneDays = task.last_done ? daysDiff(today, new Date(task.last_done)) : "无";
+
+      const statusText = task._status === "pending" ? "未完成" : "已完成";
+      const statusClass = task._status;
+
+      taskDiv.innerHTML = `
+        <b>${task.name}</b><br>
+        上次完成: ${task.last_done ? new Date(task.last_done).toISOString().split("T")[0] : "无"} ${lastDoneDays === "无" ? "" : "(" + lastDoneDays + "天前)"}<br>
+        下次需要完成: ${dueStr} (${remainingDays >= 0 ? remainingDays + "天后" : "已到期"})<br>
+        周期: ${task.frequency}天<br>
+        状态: <span class="${statusClass}">${statusText}</span><br>
+        ${task.note ? '<div class="note">备注: ' + task.note + '</div>' : ''}
+      `;
+
+      // 应用颜色状态
+      applyStatusColor(taskDiv, task, remainingDays);
+
+      const completeBtn = document.createElement("button");
+      completeBtn.className = "complete";
+      completeBtn.textContent = "完成";
+      completeBtn.onclick = ()=> { completeTask(tasks.indexOf(task)); };
+
+      const editBtn = document.createElement("button");
+      editBtn.className = "edit";
+      editBtn.textContent = "编辑";
+      editBtn.onclick = ()=> { editTask(tasks.indexOf(task)); };
+
+      const deleteBtn = document.createElement("button");
+      deleteBtn.className = "delete";
+      deleteBtn.textContent = "删除";
+      deleteBtn.onclick = ()=> { deleteTask(tasks.indexOf(task)); };
+
+      taskDiv.appendChild(completeBtn);
+      taskDiv.appendChild(editBtn);
+      taskDiv.appendChild(deleteBtn);
+
+      list.appendChild(taskDiv);
+    });
+  }
+
+  function addTask(){
+    const name = document.getElementById("taskName").value.trim();
+    if(!name){ alert("请输入任务名称"); return; }
+
+    const days = parseInt(document.getElementById("customDays").value);
+    if(!days || days<=0){ alert("请输入有效的天数"); return; }
+
+    const note = document.getElementById("taskNote").value.trim();
+
+    const today = new Date();
+    const nextDue = new Date(today);
+    nextDue.setDate(today.getDate() + days);
+
+    tasks.push({
+      name,
+      frequency: days,
+      last_done: null,
+      next_due: nextDue.toISOString(),
+      note: note || ""
+    });
+
+    saveTasks();
+    renderTasks();
+
+    // 清空输入框
+    document.getElementById("taskName").value = "";
+    document.getElementById("customDays").value = "";
+    document.getElementById("taskNote").value = "";
+  }
+
+  function completeTask(index){
+    const today = new Date();
+    tasks[index].last_done = today.toISOString();
+    const nextDue = new Date(today);
+    nextDue.setDate(today.getDate() + tasks[index].frequency);
+    tasks[index].next_due = nextDue.toISOString();
+    saveTasks();
+    renderTasks();
+  }
+
+  function editTask(index) {
+    editingIndex = index;
+    const task = tasks[index];
+
+    document.getElementById("editTaskName").value = task.name;
+    document.getElementById("editFrequency").value = task.frequency;
+    document.getElementById("editLastDone").value = task.last_done ? new Date(task.last_done).toISOString().split("T")[0] : "";
+    document.getElementById("editTaskNote").value = task.note || "";
+
+    document.getElementById("editModal").style.display = "block";
+  }
+
+  function saveEdit() {
+    if (editingIndex < 0) return;
+
+    const name = document.getElementById("editTaskName").value.trim();
+    const frequency = parseInt(document.getElementById("editFrequency").value);
+    const lastDoneStr = document.getElementById("editLastDone").value;
+    const note = document.getElementById("editTaskNote").value.trim();
+
+    if (!name) {
+      alert("请输入任务名称");
+      return;
+    }
+
+    if (!frequency || frequency <= 0) {
+      alert("请输入有效的周期天数");
+      return;
+    }
+
+    tasks[editingIndex].name = name;
+    tasks[editingIndex].frequency = frequency;
+    tasks[editingIndex].note = note || "";
+
+    // 更新上次完成时间和下次到期时间
+    if (lastDoneStr) {
+      const lastDone = new Date(lastDoneStr);
+      tasks[editingIndex].last_done = lastDone.toISOString();
+      const nextDue = new Date(lastDone);
+      nextDue.setDate(lastDone.getDate() + frequency);
+      tasks[editingIndex].next_due = nextDue.toISOString();
+    } else {
+      tasks[editingIndex].last_done = null;
+      const today = new Date();
+      const nextDue = new Date(today);
+      nextDue.setDate(today.getDate() + frequency);
+      tasks[editingIndex].next_due = nextDue.toISOString();
+    }
+
+    saveTasks();
+    renderTasks();
+    closeEditModal();
+  }
+
+  function closeEditModal() {
+    document.getElementById("editModal").style.display = "none";
+    editingIndex = -1;
+  }
+
+  function deleteTask(index){
+    if(confirm("确定删除这个任务吗？")){
+      tasks.splice(index, 1);
+      saveTasks();
+      renderTasks();
+    }
+  }
+
+  // 点击模态框外部关闭
+  window.onclick = function(event) {
+    const modal = document.getElementById("editModal");
+    if (event.target == modal) {
+      closeEditModal();
+    }
+  }
+
+  setInterval(renderTasks, 60000); // 每分钟检查提醒
+  renderTasks();
+</script>
+
+</body>
+</html>
